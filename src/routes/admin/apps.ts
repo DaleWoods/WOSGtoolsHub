@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { requireAdmin } from '../../middleware/auth.js';
 import { listCategories } from '../../services/categories.js';
-import { listActiveUsers } from '../../services/users.js';
+import { listActiveUsers, listUsers } from '../../services/users.js';
 import {
   createApp,
   deleteApp,
@@ -17,11 +17,11 @@ import {
 import { getAdminStats } from '../../services/stats.js';
 import { logSecurityEvent } from '../../services/securityLog.js';
 import { toCsv } from '../../utils/csv.js';
-import { summariseChanges } from '../../utils/diff.js';
+import { summariseAccessChanges, summariseChanges } from '../../utils/diff.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import type { AppStatus, Visibility } from '../../types/index.js';
 
-const DIFF_FIELDS = ['name', 'description', 'url', 'icon', 'status', 'visibility', 'notes', 'isActive'];
+const DIFF_FIELDS = ['name', 'description', 'url', 'icon', 'category', 'status', 'visibility', 'notes', 'isActive'];
 
 export const adminAppsRouter = Router();
 
@@ -95,12 +95,14 @@ adminAppsRouter.post(
     const input = parseAppInput(req.body);
     const app = await createApp(input);
 
+    let details: string | null = null;
     if (input.visibility === 'restricted') {
       const userIds = normaliseUserIds(req.body.userIds);
       await setAppAccess(app.id, userIds);
+      details = ['visibility: restricted', await describeAccessChanges([], userIds)].filter(Boolean).join('; ');
     }
 
-    await logSecurityEvent('app_created', res.locals.currentUser!.id, app.name, req.ip ?? null);
+    await logSecurityEvent('app_created', res.locals.currentUser!.id, app.name, req.ip ?? null, details);
     res.redirect('/admin/apps?toast=App created');
   }),
 );
@@ -166,42 +168,45 @@ adminAppsRouter.post(
   '/:id',
   asyncHandler(async (req, res) => {
     const id = Number(req.params.id);
-    const before = await getAppById(id);
+    const [before, beforeAccess] = await Promise.all([getAppById(id), getAppAccessUserIds(id)]);
     const input = parseAppInput(req.body);
+    // Access rows only apply to restricted apps; switching to `all` clears them.
+    const afterAccess = input.visibility === 'restricted' ? normaliseUserIds(req.body.userIds) : [];
     await updateApp(id, input);
+    await setAppAccess(id, afterAccess);
+    // Re-read so the diff can show the new category by name, not by id.
+    const after = await getAppById(id);
 
-    if (input.visibility === 'restricted') {
-      const userIds = normaliseUserIds(req.body.userIds);
-      await setAppAccess(id, userIds);
-    } else {
-      await setAppAccess(id, []);
-    }
-
-    const details = before
-      ? summariseChanges(
-          {
-            name: before.name,
-            description: before.description,
-            url: before.url,
-            icon: before.icon,
-            status: before.status,
-            visibility: before.visibility,
-            notes: before.notes,
-            isActive: before.is_active,
-          },
-          {
-            name: input.name,
-            description: input.description,
-            url: input.url,
-            icon: input.icon,
-            status: input.status,
-            visibility: input.visibility,
-            notes: input.notes,
-            isActive: input.isActive,
-          },
-          DIFF_FIELDS,
-        )
-      : null;
+    const fieldChanges =
+      before && after
+        ? summariseChanges(
+            {
+              name: before.name,
+              description: before.description,
+              url: before.url,
+              icon: before.icon,
+              category: before.category_name,
+              status: before.status,
+              visibility: before.visibility,
+              notes: before.notes,
+              isActive: before.is_active,
+            },
+            {
+              name: after.name,
+              description: after.description,
+              url: after.url,
+              icon: after.icon,
+              category: after.category_name,
+              status: after.status,
+              visibility: after.visibility,
+              notes: after.notes,
+              isActive: after.is_active,
+            },
+            DIFF_FIELDS,
+          )
+        : null;
+    const accessChanges = await describeAccessChanges(beforeAccess, afterAccess);
+    const details = [fieldChanges, accessChanges].filter(Boolean).join('; ') || null;
 
     await logSecurityEvent('app_updated', res.locals.currentUser!.id, input.name, req.ip ?? null, details);
     res.redirect('/admin/apps?toast=App updated');
@@ -218,6 +223,12 @@ adminAppsRouter.post(
     res.redirect('/admin/apps?toast=App deleted');
   }),
 );
+
+/** Access-list diff with user ids resolved to usernames for the security log. */
+async function describeAccessChanges(before: number[], after: number[]): Promise<string | null> {
+  const usernames = new Map((await listUsers()).map((user) => [user.id, user.username]));
+  return summariseAccessChanges(before, after, (userId) => usernames.get(userId) ?? `user #${userId}`);
+}
 
 function normaliseUserIds(raw: unknown): number[] {
   if (raw === undefined) return [];

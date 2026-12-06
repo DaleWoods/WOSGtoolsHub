@@ -140,6 +140,14 @@ every non-admin regardless of the `visibility` setting.
   comparing the record before and after the write — not just "app
   updated" with no detail. Bulk actions log one summary entry listing the
   affected app ids.
+- App diffs also cover the **category** (by name, `category: QA Tools →
+  Commercial Tools`) and the **restricted-access user list** (`access
+  granted: alice; access revoked: bob`), which lives in `app_access` rather
+  than on the app row, so a plain field diff can't see it. Switching an app
+  from `restricted` to `all` logs the revocations it implies. A new app
+  created as `restricted` logs its initial grants on the `app_created`
+  entry. (Both were missing until 2026-12-06 — a category move or an
+  access-only change logged `app_updated` with an empty diff.)
 - Filterable by date range and event type.
 
 ## 6. Data model
